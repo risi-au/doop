@@ -88,6 +88,8 @@ export default defineConfig({
   },
   server: {
     port: webPort,
+    /* local-only: the Tailscale HTTPS name that fronts this dev server */
+    allowedHosts: ['omarchy.tail7a2884.ts.net'],
     /* cargo's build output is huge and, on Windows, its binaries stay locked
        while the shell runs (EBUSY); nothing under it is ever served by vite */
     watch: {

@@ -130,6 +130,11 @@ function requestBody(routerModel: string, imageModel: string, req: ImageRequest)
     model: routerModel,
     instructions: INSTRUCTIONS,
     input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text }] }],
+    // OpenAI's Responses API folds the outer reasoning effort into the image
+    // tool's `complexity`, which gpt-image-2 rejects ("Complexity 'medium' is
+    // not supported for this image model"). Sending effort: null keeps the
+    // backend's default instead of inheriting the router model's effort.
+    reasoning: { effort: null },
     tools: [
       {
         type: 'image_generation',

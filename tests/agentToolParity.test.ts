@@ -29,6 +29,9 @@ const BY_CONTEXT = [
   'list_guidelines',
   'get_feedback', // feedback, cards and comments arrive in the kickoff
   'get_comments',
+  /* a connected MCP agent starts a thread with the resident via message_agent;
+     a resident is the recipient of such a thread, not the one starting it */
+  'message_agent',
   'list_canvases', // a resident run is scoped to its canvas
   'list_folders',
   'create_canvas',

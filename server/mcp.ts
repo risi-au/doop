@@ -1008,6 +1008,67 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
   )
 
   server.registerTool(
+    'message_agent',
+    {
+      title: 'Message the resident agent',
+      description:
+        'Start a conversation with this canvas’s resident agent — @doop by default, or a role of its team (ux, copy, brand, a11y, polish) — by leaving a canvas comment that @mentions it. Use it to ask for design work, a review, or to hand over a task; the resident replies in the same thread, so read it with get_comments and continue with reply_to_comment. An @mention is a resident task and counts against the account’s meter, exactly like a comment left in the browser. Needs edit access on the canvas.',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      inputSchema: {
+        canvas_id: z.string(),
+        message: z.string().describe('What to ask, in your own words. The @mention is added for you.'),
+        role: z
+          .enum(['doop', 'ux', 'copy', 'brand', 'a11y', 'polish'])
+          .default('doop')
+          .describe('Which resident role to address; default doop (the generalist designer).'),
+        page_id: z.string().optional().describe('Canvas page to pin the comment to; defaults to the first page.'),
+        x: z.number().optional().describe('World x on that page; defaults to 0.'),
+        y: z.number().optional().describe('World y on that page; defaults to 0.'),
+        agent_name: agentName,
+      },
+    },
+    async ({ canvas_id, message, role, page_id, x, y, agent_name }) => {
+      const canvas = await canvasFor(canvas_id, 'comment')
+      if (!canvas) return noCanvas(canvas_id)
+      const body = message.trim()
+      if (!body) return err('empty message')
+      const pages = canvasPages(canvas)
+      const pageId = page_id ?? pages[0]?.id
+      if (!pageId) return err('this canvas has no page to pin the comment to')
+      if (!pages.some((page) => page.id === pageId)) return err(`no page ${pageId} on this canvas`)
+      /* the same rule as reply_to_comment: an @mention commands the resident
+         agent to change frames, which a comment-only visitor may not do */
+      if (!(await canvasFor(canvas_id, 'edit'))) return err('asking an agent to change the canvas needs edit access')
+      const mention = `@${role} ${body}`
+      if (!mentionedRole(mention, actions.canvasRoster(canvas_id))) return err(`unknown resident role "${role}"`)
+      const actor = actorFrom(agent_name)
+      arrive(canvas_id, agent_name)
+      let gate: Awaited<ReturnType<typeof allowance.consumeResidentTask>> | undefined
+      if (ownerId) {
+        gate = await allowance.consumeResidentTask(ownerId)
+        if (!gate.ok)
+          return err(
+            `resident task limit reached (${gate.used}/${gate.limit}) — connect a model account or retry later`,
+          )
+      }
+      const comment = await actions.addCanvasComment(
+        canvas_id,
+        { pageId, x: Number.isFinite(x) ? (x as number) : 0, y: Number.isFinite(y) ? (y as number) : 0, text: mention },
+        actor.name,
+        ownerId,
+      )
+      if (!comment) {
+        if (gate && ownerId)
+          await allowance
+            .refundResidentTask(gate, ownerId)
+            .catch((e) => console.error(`[mcp] could not refund a resident task for ${ownerId}:`, e))
+        return err('the page went away while the comment was being written')
+      }
+      return withFeedback(text(comment), canvas_id, actor)
+    },
+  )
+
+  server.registerTool(
     'resolve_comment',
     {
       title: 'Resolve a comment',

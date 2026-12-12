@@ -89,6 +89,8 @@ export interface GeneratedImage {
   height: number
   /** a small preview the agent can look at without paying for the full image */
   preview: { data: string; mime: 'image/jpeg' }
+  /** Unmodified provider PNG, only for explicit archive requests. */
+  original?: Buffer
   /** who paid: "ChatGPT", "OpenAI", "Gemini", or "server" */
   billedTo: string
 }
@@ -98,6 +100,7 @@ export type Generator =
   | {
       ok: true
       label: string
+      chatgptSubscription?: boolean
       /** set on server-key generators: the env var to blame when auth fails */
       authHint?: string
       /** set when a custom provider draws a catalogue model: its name */
@@ -178,6 +181,7 @@ function chatgptGenerator(account: ModelAccount, imageModel: string): Generator 
   return {
     ok: true,
     label: 'ChatGPT',
+    chatgptSubscription: true,
     run: async (req) => {
       const live = await withFreshToken(account)
       return generateViaResponses(
@@ -699,15 +703,24 @@ async function finish(png: Buffer, billedTo: string): Promise<GeneratedImage> {
 const MAX_PROMPT_CHARS = 4000
 
 /** Generate one image for a payer. Throws with a message the agent can act on. */
-export async function generateImage(payerId: string | undefined, req: ImageRequest): Promise<GeneratedImage> {
+export async function generateImage(
+  payerId: string | undefined,
+  req: ImageRequest,
+  chatgptOriginal = false,
+): Promise<GeneratedImage> {
   const prompt = req.prompt.trim()
   if (!prompt) throw new Error('prompt must be a non-empty string')
   if (prompt.length > MAX_PROMPT_CHARS) throw new Error(`prompt is too long (max ${MAX_PROMPT_CHARS} characters)`)
   const generator = await generatorFor(payerId)
   if (!generator.ok) throw new Error(generator.reason)
+  if (chatgptOriginal && !generator.chatgptSubscription) {
+    throw new Error('Choose the ChatGPT subscription for original PNGs. No generation submitted.')
+  }
   try {
     const png = await generator.run({ ...req, prompt })
-    return finish(png, generator.label)
+    const image = await finish(png, generator.label)
+    if (chatgptOriginal) image.original = png
+    return image
   } catch (err) {
     if (err instanceof ModelAuthError && generator.authHint) {
       /* these are the SERVER's credentials — "reconnect your account" would

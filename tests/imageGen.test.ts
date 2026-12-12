@@ -79,6 +79,25 @@ describe('the hosted image_generation request', () => {
 })
 
 describe('who pays', () => {
+  it('retains the untouched ChatGPT original on explicit request', async () => {
+    mockedGetAccounts.mockResolvedValue([
+      { enabled: true, userId: 'u1', kind: 'chatgpt', accessToken: 'fixture', connectedAt: 1 },
+    ])
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(await imageStream())
+    const image = await generateImage('u1', { prompt: 'red circle' }, true)
+    expect(image.original?.toString('base64')).toBe(await tinyPng())
+    expect(image.buf).not.toEqual(image.original)
+  })
+
+  it('refuses other billing before submitting a ChatGPT original request', async () => {
+    mockedGetAccounts.mockResolvedValue([
+      { enabled: true, userId: 'u1', kind: 'openai-key', apiKey: 'fixture', connectedAt: 1 },
+    ])
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected call'))
+    await expect(generateImage('u1', { prompt: 'circle' }, true)).rejects.toThrow(/No generation submitted/)
+    expect(fetchSpy).not.toHaveBeenCalled()
+  })
+
   it('runs on a connected ChatGPT subscription through the Codex backend', async () => {
     mockedGetAccounts.mockResolvedValue([
       { enabled: true, userId: 'u1', kind: 'chatgpt', accessToken: 'tok', accountId: 'acct', connectedAt: 1 },
@@ -87,6 +106,7 @@ describe('who pays', () => {
 
     const image = await generateImage('u1', { prompt: 'a red circle' })
 
+    expect(image.original).toBeUndefined()
     expect(image.billedTo).toBe('ChatGPT')
     expect(image.mime).toBe('image/webp')
     expect(image.width).toBe(8)

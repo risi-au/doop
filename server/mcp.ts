@@ -1774,15 +1774,31 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       inputSchema: {
         ...TOOL_SHAPES.generate_image,
+        chatgpt_original: z
+          .boolean()
+          .optional()
+          .describe(
+            'Require the ChatGPT subscription and return the untouched PNG as original_url. Refuse other billing providers before generation.',
+          ),
         canvas_id: z.string().describe('The canvas this image belongs to'),
         agent_name: agentName,
       },
     },
-    async ({ prompt, aspect, quality, canvas_id, agent_name }) => {
+    async ({ prompt, aspect, quality, canvas_id, agent_name, chatgpt_original }) => {
       if (!(await canvasFor(canvas_id, 'edit'))) return noCanvas(canvas_id)
       if (!generations.take(ownerId ?? agent_name)) return err('image generation rate limit — wait a minute')
       try {
-        const image = await imageGen.generateImage(ownerId, { prompt, aspect, quality })
+        const image = await imageGen.generateImage(ownerId, { prompt, aspect, quality }, chatgpt_original)
+        const original = image.original
+          ? await assets.createAsset(
+              image.original,
+              { canvasId: canvas_id, ownerId, uploadedBy: agent_name },
+              {
+                bytes: 32 * 1024 * 1024,
+                message: () => 'Original image exceeds 32 MB',
+              },
+            )
+          : undefined
         const asset = await assets.createAsset(image.buf, { canvasId: canvas_id, ownerId, uploadedBy: agent_name })
         const url = `${env.BETTER_AUTH_URL}/a/${asset.id}.${asset.ext}`
         capture(ownerId ?? agent_name, 'image_generated', {
@@ -1804,6 +1820,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
                   mime: asset.mime,
                   size_bytes: asset.size,
                   billed_to: image.billedTo,
+                  ...(original && { original_url: `${env.BETTER_AUTH_URL}/a/${original.id}.${original.ext}` }),
                   usage: `<img src="${url}" alt="" style="object-fit: cover">`,
                 },
                 null,

@@ -1,4 +1,3 @@
-import { dreaminaImage } from './dreamina.ts'
 import { reportError } from './errorReports.ts'
 import { env } from './env.ts'
 import { resolveAgentBrand } from '../shared/agentBrand.ts'
@@ -72,7 +71,7 @@ import { ESCAPED_HTML_NOTE, looksEscapedHtml } from './escapedHtml.ts'
 import * as assets from './assets.ts'
 import { uploadCap } from './entitlements.ts'
 import * as imageSearch from './imageSearch.ts'
-import * as imageGen from './imageGen.ts'
+import { IMAGE_TOOL_NOTE, runImageTool } from './imageTool.ts'
 import * as backgrounds from './backgrounds.ts'
 import { viewWebsite } from './website.ts'
 import { createImportedWebpageFrame } from './webpageImport.ts'
@@ -307,10 +306,6 @@ const uploads = rateLimiter({ limit: UPLOADS_PER_MIN, windowMs: 60_000 })
 
 /* photo search burns the shared Pexels quota (200 req/hour on the free tier) */
 const searches = rateLimiter({ limit: env.MCP_SEARCHES_PER_MIN, windowMs: 60_000 })
-
-/* generation spends the payer's subscription quota or money — keep a burst
-   of retries from draining it */
-const generations = rateLimiter({ limit: env.MCP_GENERATIONS_PER_MIN, windowMs: 60_000 })
 
 /* importing writes a potentially large HTML frame, so keep it at the same
    conservative per-user rate as the browser UI's import endpoint */
@@ -1771,91 +1766,21 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
     'generate_image',
     {
       title: 'Generate an image with AI',
-      description: `Choose provider chatgpt for a subscription-only PNG, or dreamina on a configured workstation. For Dreamina, quote first and use the same request_id, aspect and prompt on run after the owner approves the quoted credits. No provider fallback. Generate an image from a text prompt and store it as a permanent asset on this origin — returns the URL to embed plus a preview you can look at. ${imageGen.IMAGE_PROVIDER_NOTE} Use it for visuals stock search cannot supply: brand-specific illustration, a product render, a mascot, abstract hero art in the frame's exact palette. Prefer search_images for ordinary photography. It costs the connecting human quota or money, so write ONE considered prompt: subject, style, composition, palette hexes, lighting, what to leave out. Generation takes 20–60 seconds. ONLY generate when the design genuinely needs it or the human asked.`,
+      description: `${IMAGE_TOOL_NOTE} Generate an image from a text prompt and store it as a permanent asset on this origin. Use it for visuals stock search cannot supply: brand-specific illustration, a product render, a mascot, abstract hero art in the frame's exact palette. Prefer search_images for ordinary photography. It costs the connecting human quota or money, so write ONE considered prompt: subject, style, composition, palette hexes, lighting, what to leave out. Generation takes 20–60 seconds. ONLY generate when the design genuinely needs it or the human asked.`,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       inputSchema: {
         ...TOOL_SHAPES.generate_image,
-        provider: z.enum(['chatgpt', 'dreamina']).optional(),
-        dreamina: z
-          .strictObject({
-            action: z.enum(['quote', 'run']),
-            request_id: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/),
-            max_credits: z.number().int().nonnegative().optional(),
-          })
-          .optional(),
-        chatgpt_original: z
-          .boolean()
-          .optional()
-          .describe(
-            'Require the ChatGPT subscription and return the untouched PNG as original_url. Refuse other billing providers before generation.',
-          ),
         canvas_id: z.string().describe('The canvas this image belongs to'),
         agent_name: agentName,
       },
     },
-    async ({ prompt, aspect, quality, canvas_id, agent_name, chatgpt_original, provider, dreamina }) => {
+    async ({ canvas_id, agent_name, ...input }) => {
       if (!(await canvasFor(canvas_id, 'edit'))) return noCanvas(canvas_id)
-      if (!generations.take(ownerId ?? agent_name)) return err('image generation rate limit — wait a minute')
-      if (provider === 'dreamina') {
-        if (!dreamina || chatgpt_original) return err('Choose only Dreamina and specify a quote or run request.')
-        try {
-          const result = await dreaminaImage({
-            owner: ownerId,
-            canvas: canvas_id,
-            prompt,
-            aspect,
-            job: dreamina.request_id,
-            action: dreamina.action,
-            maxCredits: dreamina.max_credits,
-          })
-          if (result.kind === 'quote') return text({ ok: true, provider: 'dreamina', ...result })
-          if (!['image/png', 'image/jpeg', 'image/webp'].includes(assets.sniffMime(result.original) ?? ''))
-            return err('Invalid Dreamina original.')
-          const asset = await assets.createAsset(
-            result.original,
-            { canvasId: canvas_id, ownerId, uploadedBy: agent_name },
-            {
-              bytes: 32 * 1024 * 1024,
-              message: () => 'Original image exceeds 32 MB',
-            },
-          )
-          const url = `${env.BETTER_AUTH_URL}/a/${asset.id}.${asset.ext}`
-          return text({
-            ok: true,
-            original_url: url,
-            url,
-            billed_to: 'Dreamina',
-            mime: asset.mime,
-            sha256: result.digest,
-            credits: result.credits,
-            approval_id: result.approval_id,
-          })
-        } catch {
-          // A child process error can contain the command, prompt or account data.
-          return err(
-            'Dreamina request failed. Check workstation access, approval and the saved request before retrying.',
-          )
-        }
-      }
-      if (dreamina) return err('Dreamina options require provider dreamina.')
       try {
-        const image = await imageGen.generateImage(
-          ownerId,
-          { prompt, aspect, quality },
-          provider === 'chatgpt' || chatgpt_original,
-        )
-        const original = image.original
-          ? await assets.createAsset(
-              image.original,
-              { canvasId: canvas_id, ownerId, uploadedBy: agent_name },
-              {
-                bytes: 32 * 1024 * 1024,
-                message: () => 'Original image exceeds 32 MB',
-              },
-            )
-          : undefined
-        const asset = await assets.createAsset(image.buf, { canvasId: canvas_id, ownerId, uploadedBy: agent_name })
-        const url = `${env.BETTER_AUTH_URL}/a/${asset.id}.${asset.ext}`
+        const generated = await runImageTool(input, { canvasId: canvas_id, ownerId, uploadedBy: agent_name })
+        if (generated.kind !== 'standard') return text(generated.receipt)
+        const { image, asset, url, originalUrl } = generated
+        const { aspect, quality } = input
         capture(ownerId ?? agent_name, 'image_generated', {
           canvas_id,
           aspect,
@@ -1875,7 +1800,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
                   mime: asset.mime,
                   size_bytes: asset.size,
                   billed_to: image.billedTo,
-                  ...(original && { original_url: `${env.BETTER_AUTH_URL}/a/${original.id}.${original.ext}` }),
+                  ...(originalUrl && { original_url: originalUrl }),
                   usage: `<img src="${url}" alt="" style="object-fit: cover">`,
                 },
                 null,

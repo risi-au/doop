@@ -224,11 +224,27 @@ export const TOOL_SHAPES = {
     file_name: z.string().optional().describe('The file name the library shows, e.g. "Oxanium-Light.ttf"'),
   },
   generate_image: {
+    provider: z.enum(['chatgpt', 'dreamina']).optional(),
+    dreamina: z
+      .strictObject({
+        action: z.enum(['quote', 'run']),
+        request_id: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/),
+        max_credits: z.number().int().nonnegative().optional(),
+      })
+      .optional(),
+    chatgpt_original: z
+      .boolean()
+      .optional()
+      .describe(
+        'Require the ChatGPT subscription and return the untouched PNG as original_url. Refuse other billing providers before generation.',
+      ),
     prompt: z.string().describe('What to draw: subject, style, composition, palette, lighting, mood'),
     aspect: z
       .enum(IMAGE_ASPECTS)
       .optional()
-      .describe('square 1024×1024 (default), landscape 1536×1024, portrait 1024×1536 — match the slot'),
+      .describe(
+        'square 1024×1024 (default), landscape 1536×1024, portrait 1024×1536. Dreamina 2K uses 1:1, 4:3, 3:4 respectively',
+      ),
     quality: z.enum(IMAGE_QUALITIES).optional().describe('low is fast and cheap; default medium'),
   },
   search_images: {

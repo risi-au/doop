@@ -97,6 +97,8 @@ describe('MCP generate_image tool contract', () => {
       const generate = tools.find((tool) => tool.name === 'generate_image')
       expect(generate).toBeDefined()
       const schema = generate!.inputSchema as ToolInputSchema
+      expect(schema.properties?.provider).toMatchObject({ enum: ['chatgpt', 'dreamina'] })
+      expect(schema.properties?.dreamina).toBeDefined()
       expect(schema.properties).toEqual(
         expect.objectContaining({
           prompt: expect.any(Object),
@@ -590,5 +592,97 @@ it('update_frame normalizes and clears rotation while retaining page validation'
     expect(frame).toHaveProperty('rotation', undefined)
   } finally {
     await close()
+  }
+})
+
+it('generates Dreamina originals in Doop only for the quoted owner, canvas, brief and approved ceiling', async () => {
+  const { store } = await import('../server/store.ts')
+  const assets = await import('../server/assets.ts')
+  const { mkdtemp, writeFile, rm } = await import('node:fs/promises')
+  const { resolve } = await import('node:path')
+  const dir = await mkdtemp(resolve('.test-doop-dreamina-'))
+  const ownerId = 'test-dreamina-owner'
+  const canvas = {
+    id: 'dreamina-local-canvas',
+    ownerId,
+    name: 'Post',
+    pages: [{ id: 'main', name: 'Main' }],
+    frames: [],
+    createdAt: 0,
+    updatedAt: 0,
+  }
+  const settings = { doop_owner: ownerId, canvas: canvas.id, approved_jobs: {} as Record<string, number> }
+  const config = resolve(dir, 'workstation.json')
+  const bridge = resolve(dir, 'fixture.py')
+  const save = () => writeFile(config, JSON.stringify(settings), { mode: 0o600 })
+  const fixture = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+  const created = vi
+    .spyOn(assets, 'createAsset')
+    .mockResolvedValue({ id: 'doop-original', mime: 'image/png', ext: 'png', size: fixture.length })
+  const server = buildMcpServer('Test', ownerId)
+  const client = new Client({ name: 'doop-dreamina-test', version: '1.0.0' })
+  try {
+    await save()
+    await writeFile(resolve(dir, 'fixture.png'), fixture)
+    await writeFile(
+      bridge,
+      `import json,sys,pathlib
+a=sys.argv
+out=dict(requestId=a[a.index('--request-id')+1],credits=4,model='seedream_5.5')
+if a[1]=='quote':
+ assert a[a.index('--ratio')+1]=='3:4'
+else:
+ assert a[1]=='run' and a[a.index('--approve-credits')+1]=='4'
+ out['file']=str(pathlib.Path(__file__).with_suffix('.png'))
+print(json.dumps(dict(ok=True,data=out)))`,
+    )
+    vi.stubEnv('DOOP_DREAMINA_BRIDGE', bridge)
+    vi.stubEnv('DOOP_DREAMINA_WORKSTATION', config)
+    store.canvases.set(canvas.id, canvas)
+    const [a, b] = InMemoryTransport.createLinkedPair()
+    await server.connect(b)
+    await client.connect(a)
+    const call = (action: string, max_credits?: number, prompt = 'candid Australian workshop') =>
+      client.callTool({
+        name: 'generate_image',
+        arguments: {
+          provider: 'dreamina',
+          canvas_id: canvas.id,
+          prompt,
+          agent_name: 'Studio',
+          aspect: 'portrait',
+          dreamina: { action, request_id: 'same-job', max_credits },
+        },
+      })
+    const quote = await call('quote')
+    expect(quote.isError).toBeFalsy()
+    const info = JSON.parse((quote.content as { text: string }[])[0]!.text)
+    expect(info).toMatchObject({ provider: 'dreamina', kind: 'quote', credits: 4 })
+    expect((await call('run', 4)).isError).toBe(true)
+    settings.approved_jobs[info.approval_id] = 4
+    await save()
+    expect((await call('run', 5)).isError).toBe(true)
+    expect((await call('run', 4, 'changed brief')).isError).toBe(true)
+    expect(created).not.toHaveBeenCalled()
+    const image = await call('run', 4)
+    expect(image.isError).toBeFalsy()
+    expect(JSON.parse((image.content as { text: string }[])[0]!.text)).toMatchObject({
+      original_url: expect.stringMatching(/\/a\/doop-original\.png$/),
+      billed_to: 'Dreamina',
+      credits: 4,
+      approval_id: info.approval_id,
+    })
+    expect(created).toHaveBeenCalledWith(
+      fixture,
+      expect.objectContaining({ canvasId: canvas.id, ownerId }),
+      expect.any(Object),
+    )
+  } finally {
+    created.mockRestore()
+    vi.unstubAllEnvs()
+    store.canvases.delete(canvas.id)
+    await client.close()
+    await server.close()
+    await rm(dir, { recursive: true, force: true })
   }
 })
